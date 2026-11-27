@@ -4860,7 +4860,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                const n2n_sock_t * ipv6_candidate )
 {
     int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family != 0 && lan_sock->port != 0 &&
+                    lan_sock->family == AF_INET && lan_sock->port != 0 &&
                     eee->my_public_sock.family == AF_INET &&
                     pub_sock->family == AF_INET &&
                     memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
@@ -4875,7 +4875,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
+        if (pending->num_sockets >= 2 && pending->sockets[1].family == AF_INET && pending->sockets[1].port != 0) {
             n2n_sock_t lan = pending->sockets[1];
             lan.port = pending->sockets[0].port;
             send_register(eee, &lan);
