@@ -485,8 +485,7 @@ ssize_t tuntap_read_begin_overlapped(struct tuntap_dev *tuntap) {
     case ERROR_OPERATION_ABORTED:
     case ERROR_INVALID_HANDLE:
     case ERROR_HANDLE_EOF:
-        /* TAP handle is gone (system resume / driver reset); reopen it. */
-        tuntap->read_fatal = 1;
+        /* Normal during shutdown / idle — silent. */
         return -1;
     default: {
         W32_ERROR(GetLastError(), error);
@@ -518,8 +517,7 @@ ssize_t tuntap_read_complete_overlapped(struct tuntap_dev *tuntap) {
         if (err == ERROR_OPERATION_ABORTED || err == ERROR_INVALID_HANDLE ||
             err == ERROR_HANDLE_EOF)
         {
-            /* Device reset / closed — signal that the handle must be reopened. */
-            tuntap->read_fatal = 1;
+            /* Normal during shutdown — silent. */
             return -1;
         }
         W32_ERROR(err, error);
@@ -636,7 +634,6 @@ int tuntap_restart( tuntap_dev* device ) {
 
     ResetEvent(device->overlap_write.hEvent);
     ResetEvent(device->overlap_read.hEvent);
-    device->read_pending = 0;   /* the pending IRP died with the old handle */
 
     swprintf(tapname, sizeof(tapname), USERMODEDEVICEDIR "%s" TAP_WIN_SUFFIX, device->device_name);
     device->device_handle = CreateFile(
@@ -645,10 +642,9 @@ int tuntap_restart( tuntap_dev* device ) {
         0, OPEN_EXISTING, FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, 0
     );
     if(device->device_handle == INVALID_HANDLE_VALUE) {
-        /* Numeric code only: localized text breaks traceEvent's narrow vsnprintf. */
-        DWORD err = GetLastError();
-        traceEvent(TRACE_ERROR, "Unable to reopen TAP adapter %ls (winerr=%lu)",
-                   device->device_name, (unsigned long) err);
+        W32_ERROR(GetLastError(), error)
+        traceEvent(TRACE_ERROR, "Unable to reopen TAP adapter %ls: %ls", device->device_name, error);
+        W32_ERROR_FREE(error)
         return -1;
     }
 
@@ -659,8 +655,9 @@ int tuntap_restart( tuntap_dev* device ) {
     }
 
     if (rc != 0) {
-        traceEvent(TRACE_WARNING, "Unable to set device %ls IP address (winerr=%lu)",
-                   device->device_name, (unsigned long) rc);
+        W32_ERROR(rc, error)
+        traceEvent(TRACE_WARNING, "Unable to set device %ls IP address: %u", device->device_name, error);
+        W32_ERROR_FREE(error)
 
         return -1;
     }
@@ -669,8 +666,9 @@ int tuntap_restart( tuntap_dev* device ) {
         rc = set_static_routes(device);
 
         if (rc != 0) {
-            traceEvent(TRACE_WARNING, "Unable to set device %ls static route (winerr=%lu)",
-                       device->device_name, (unsigned long) rc);
+            W32_ERROR(rc, error)
+            traceEvent(TRACE_WARNING, "Unable to set device %ls static route: %u", device->device_name, error);
+            W32_ERROR_FREE(error)
 
             return -1;
         }
@@ -688,9 +686,9 @@ int tuntap_restart( tuntap_dev* device ) {
         &status, sizeof (status),
         &status, sizeof (status), &len, NULL
     )) {
-        DWORD err = GetLastError();
-        traceEvent(TRACE_ERROR, "Unable to enable TAP adapter %ls (winerr=%lu)",
-                   device->device_name, (unsigned long) err);
+        W32_ERROR(GetLastError(), error);
+        traceEvent(TRACE_ERROR, "Unable to enable TAP adapter %ls: %ls", device->device_name, error);
+        W32_ERROR_FREE(error);
         return -1;
     }
 
@@ -707,9 +705,6 @@ int tuntap_restart( tuntap_dev* device ) {
         traceEvent(TRACE_ERROR, "Failed to re-create TAP write thread!");
         return -1;
     }
-
-    /* Let the main loop re-arm the reader against the new handle. */
-    device->read_fatal = 0;
 
     return 0;
 }
