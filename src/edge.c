@@ -77,7 +77,7 @@
 #define PUNCH_ANSWER_INTERVAL           5    /* sec: throttle for answering a peer's PROBE with an extra round */
 #define PUNCH_ACTIVE_WINDOW             30   /* sec: peer heard from within this window counts as communicating */
 #define PUNCH_DIRECT_ALIVE_SECS         300  /* sec: an established direct link is alive (no re-punch) */
-#define PUNCH_REPUNCH_IDLE_SECS         5    /* sec: 7.1 semantics - a direct link silent for this long is re-punched on handoff */
+#define NAT_PUNCH_DEFER_SECS            12   /* sec: max wait for the NAT verdict before punching anyway */
 #define P2P_DISPLAY_DIRECT_SECS         60   /* sec: a direct frame this recent lists the peer under P2P_with */
 #define CACHE_DST_TTL                   5    /* sec: cached P2P destination TTL */
 
@@ -836,21 +836,6 @@ static int sn_source_ok( const n2n_edge_t * eee, const n2n_sock_t * sender )
     if ( eee->supernode.family == AF_INET && sender->family == AF_INET &&
          sender->port == (uint16_t)( eee->supernode.port + 1 ) &&
          memcmp( sender->addr.v4, eee->supernode.addr.v4, IPV4_SIZE ) == 0 )
-        return 1;
-    return 0;
-}
-
-/** Is this sender the supernode we are currently registered with?
- *  Punching information (peer addresses and relay help) is only accepted from
- *  the active supernode: a brother / failover / co-hosted SN sees different NAT
- *  mappings, and adopting its view would make us punch the wrong ip:port.
- *  NAT detection is not affected - it uses the REGISTER_SUPER_ACK echoes. */
-static int sn_is_active_sn( const n2n_edge_t * eee, const n2n_sock_t * sender )
-{
-    if ( sock_equal( (n2n_sock_t*)sender, (n2n_sock_t*)&eee->supernode ) == 0 )
-        return 1;
-    if ( eee->supernode_alt.family != 0 &&
-         sock_equal( (n2n_sock_t*)sender, (n2n_sock_t*)&eee->supernode_alt ) == 0 )
         return 1;
     return 0;
 }
@@ -1733,6 +1718,42 @@ static unsigned punch_retry_limit_for( const n2n_edge_t * eee, const struct peer
     if ( eee->nat_type == N2N_NAT_SYMMETRIC || peer->nat_type == N2N_NAT_SYMMETRIC )
         return PUNCH_RETRY_LIMIT_SYM;
     return PUNCH_RETRY_LIMIT;
+}
+
+/** The NAT verdict is an input to the punch (round count, retry limit, port
+ *  prediction), so punching waits for it. The wait is bounded: once the NAT
+ *  phase has had NAT_PUNCH_DEFER_SECS to settle we punch anyway. */
+static int nat_ready_for_punch( const n2n_edge_t * eee, time_t now )
+{
+    return ( eee->nat_final ||
+             ( eee->punch_defer_at != 0 &&
+               ( now - eee->punch_defer_at ) >= NAT_PUNCH_DEFER_SECS ) );
+}
+
+/** Should this punch be held back? Returns 1 when NAT is still undecided and
+ *  the bounded wait has not expired; arms the deferral timer on first use. */
+static int punch_should_defer( n2n_edge_t * eee, struct peer_info * peer, time_t now )
+{
+    if ( eee->nat_final )
+        return 0;
+    peer->punch_deferred = 1;
+    if ( eee->punch_defer_at == 0 )
+        eee->punch_defer_at = now;
+    return 1;
+}
+
+/** Is a punch currently in flight? While one runs, further NAT probing is
+ *  held back so the verdict cannot move underneath the punching edge. */
+static int punch_in_flight( const n2n_edge_t * eee )
+{
+    const struct peer_info * p = eee->pending_peers;
+    while ( p )
+    {
+        if ( p->punch_start_time != 0 && !p->punch_failed )
+            return 1;
+        p = p->next;
+    }
+    return 0;
 }
 
 static void peer_observe_port( struct peer_info * peer, const n2n_sock_t * sock )
@@ -3132,7 +3153,11 @@ static void update_supernode_reg( n2n_edge_t * eee, time_t nowTime )
          !eee->sn_ask_backup && !eee->sn_all_failed &&
          eee->supernode.family != 0 &&
          eee->nat_seen_sn1.family == AF_INET &&
-         !eee->nat_final )
+         !eee->nat_final &&
+         /* NAT-first sequencing: if the bounded wait expired without a verdict,
+          * keep probing suspended while a punch is running so the verdict
+          * cannot move under the punching edge. It resumes once punching ends. */
+         !( nat_ready_for_punch( eee, nowTime ) && punch_in_flight( eee ) ) )
     {
         if ( eee->nat_probe_pending &&
              nowTime > eee->nat_probe_time + NAT_SYM_RETRY_SECS )
@@ -4025,7 +4050,7 @@ static int handle_PACKET( n2n_edge_t * eee,
                 scan = find_peer_by_mac(eee->pending_peers, pkt->srcMac);
             }
             if (NULL == scan) {
-                if (from_supernode && !is_empty_ip_address(&pkt->sock)) {
+                if (from_supernode) {
                     macstr_t mac_buf;
                     struct peer_info *p = (struct peer_info *)calloc(1, sizeof(struct peer_info));
                     if (p) {
@@ -4860,7 +4885,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
                                const n2n_sock_t * ipv6_candidate )
 {
     int same_lan = (aflags & N2N_AFLAGS_LOCAL_SOCKET) &&
-                    lan_sock->family == AF_INET && lan_sock->port != 0 &&
+                    lan_sock->family != 0 && lan_sock->port != 0 &&
                     eee->my_public_sock.family == AF_INET &&
                     pub_sock->family == AF_INET &&
                     memcmp(eee->my_public_sock.addr.v4, pub_sock->addr.v4, IPV4_SIZE) == 0;
@@ -4875,7 +4900,7 @@ static void try_peer_lan_ipv4( n2n_edge_t * eee,
         try_send_register_lan(eee, 1, pending->mac_addr, pub_sock, &lan);
     } else {
         try_send_register(eee, 1, pending->mac_addr, &pending->sock);
-        if (pending->num_sockets >= 2 && pending->sockets[1].family == AF_INET && pending->sockets[1].port != 0) {
+        if (pending->num_sockets >= 2 && pending->sockets[1].family != 0 && pending->sockets[1].port != 0) {
             n2n_sock_t lan = pending->sockets[1];
             lan.port = pending->sockets[0].port;
             send_register(eee, &lan);
@@ -5197,16 +5222,7 @@ process_n2n_packet:
         memcpy( compact_pkt.srcMac, compact_srcMac, N2N_MAC_SIZE );
         memcpy( compact_pkt.dstMac, compact_dstMac, N2N_MAC_SIZE );
         if ( from_supernode )
-        {
-            /* Only the active supernode may relay for us. */
-            if ( !eee->use_ws && !sn_is_active_sn( eee, &sender ) )
-            {
-                traceEvent( TRACE_DEBUG, "compact PACKET relayed by non-active supernode %s dropped",
-                            sock_to_cstr(sockbuf1, &sender) );
-                return 1;
-            }
             compact_pkt.sock = compact_sock;
-        }
         compact_pkt.transform = eee->transop[eee->tx_transop_idx].transform_id;
 
         traceEvent(TRACE_DEBUG, "Rx compact PACKET from %s (%s)",
@@ -5240,16 +5256,6 @@ process_n2n_packet:
             /* process PACKET - most frequent so first in list. */
             n2n_PACKET_t pkt;
 
-            /* Only the active supernode may relay for us: a brother / failover
-             * SN still has us registered for a while, and both its data and the
-             * mapping it embeds are rejected. */
-            if ( from_supernode && !eee->use_ws && !sn_is_active_sn( eee, &sender ) )
-            {
-                traceEvent( TRACE_DEBUG, "PACKET relayed by non-active supernode %s dropped",
-                            sock_to_cstr(sockbuf1, &sender) );
-                return 1;
-            }
-
             decode_PACKET( &pkt, &cmn, udp_buf, &rem, &idx );
 
             if ( pkt.sock.family )
@@ -5270,14 +5276,6 @@ process_n2n_packet:
             n2n_REGISTER_t reg;
 
             decode_REGISTER( &reg, &cmn, udp_buf, &rem, &idx );
-
-            /* Punching information is only accepted from the active supernode. */
-            if ( from_supernode && !eee->use_ws && !sn_is_active_sn( eee, &sender ) )
-            {
-                traceEvent( TRACE_DEBUG, "REGISTER relayed by non-active supernode %s ignored",
-                            sock_to_cstr(sockbuf1, &sender) );
-                return 1;
-            }
 
             if ( reg.sock.family &&
                  eee->my_public_sock.family == AF_INET &&
@@ -5491,12 +5489,17 @@ process_n2n_packet:
         }
         else if(msg_type == n2n_peer_info)
         {
-            /* Only the active supernode may tell us where a peer is (PUNCH
-             * handoff, relay assignment or address refresh). */
-            if ( !eee->use_ws && !sn_is_active_sn( eee, &sender ) )
+            /* Punching only trusts the supernode we are registered with (or its
+             * other address family). A brother / failover SN observes a
+             * different mapping for the peer, and letting its PEER_INFO through
+             * would flip the punch target mid-round. */
+            if ( !eee->use_ws &&
+                 sock_equal( &sender, &eee->supernode ) != 0 &&
+                 ( eee->supernode_alt.family == 0 ||
+                   sock_equal( &sender, &eee->supernode_alt ) != 0 ) )
             {
                 traceEvent( TRACE_DEBUG, "PEER_INFO from non-active supernode %s ignored",
-                            sock_to_cstr(sockbuf1, &sender) );
+                            sock_to_cstr( sockbuf1, &sender ) );
                 return 1;
             }
 
@@ -5680,7 +5683,8 @@ process_n2n_packet:
                         if (nt) pending->nat_type = nt;
                     }
                     /* Do not refresh last_seen: SN metadata is not peer traffic. */
-                    if (addr_changed && was_communicating)
+                    if (addr_changed && was_communicating &&
+                        !punch_should_defer( eee, pending, n2n_now() ))
                         restart_punch_for_peer(eee, pending, pi.aflags,
                                                &pi.sockets[0], &pi.sockets[1]);
                     PEERS_UNLOCK(eee);
@@ -5715,10 +5719,9 @@ process_n2n_packet:
             }
 
             if (known) {
-                /* 7.1 semantics: only a link that carried traffic within the last
-                 * 5s is kept; otherwise the supernode's fresh handoff is applied. */
+                /* Skip punch handover for a live direct peer. */
                 if (known->direct_seen != 0 &&
-                    (n2n_now() - known->direct_seen) < PUNCH_REPUNCH_IDLE_SECS) {
+                    (n2n_now() - known->direct_seen) < PUNCH_DIRECT_ALIVE_SECS) {
                     PEERS_UNLOCK(eee);
                     return 1;
                 }
@@ -5778,14 +5781,17 @@ process_n2n_packet:
             /* Same-address handoff must NOT restart the punch: that would
              * re-arm rounds endlessly (direct link / QUERY-PUNCH loop / retry chain). */
             int direct_alive = ( pending->direct_seen != 0 &&
-                                 ( n2n_now() - pending->direct_seen ) < PUNCH_REPUNCH_IDLE_SECS );
+                                 ( n2n_now() - pending->direct_seen ) < PUNCH_DIRECT_ALIVE_SECS );
             int punch_running = ( pending->punch_start_time != 0 ||
                                   pending->lan_punch_start != 0 );
             if ( addr_changed ||
                  ( !punch_running && !direct_alive ) )
             {
-                restart_punch_for_peer( eee, pending, pi.aflags,
-                                        &pi.sockets[0], &pi.sockets[1] );
+                /* NAT-first sequencing: addresses are updated above either way;
+                 * only the punch start waits for the (bounded) NAT verdict. */
+                if ( !punch_should_defer( eee, pending, n2n_now() ))
+                    restart_punch_for_peer( eee, pending, pi.aflags,
+                                            &pi.sockets[0], &pi.sockets[1] );
             }
 
             PEERS_UNLOCK(eee);
@@ -8210,6 +8216,25 @@ static int run_loop(n2n_edge_t * eee )
         PEERS_LOCK(eee);
         /* WS mode disables P2P hole-punching, forces relay via supernode */
         if (!eee->use_ws) {
+            /* NAT-first sequencing: release only the punches that were held
+             * while the verdict was pending. nat_type is frozen by now, so the
+             * rounds / retry limit / port prediction match this peer. */
+            if ( nat_ready_for_punch( eee, nowTime ) ) {
+                struct peer_info * p = eee->pending_peers;
+                while ( p ) {
+                    if ( p->punch_deferred && p->punch_start_time == 0 &&
+                         !p->punch_failed &&
+                         p->sockets[0].family != 0 && p->sockets[0].port != 0 ) {
+                        uint16_t aflags = ( p->num_sockets >= 2 &&
+                                            p->sockets[1].family == AF_INET )
+                                          ? N2N_AFLAGS_LOCAL_SOCKET : 0;
+                        p->punch_deferred = 0;
+                        restart_punch_for_peer( eee, p, aflags,
+                                                &p->sockets[0], &p->sockets[1] );
+                    }
+                    p = p->next;
+                }
+            }
             check_punch_timeouts(eee, nowTime);
         }
         PEERS_UNLOCK(eee);

@@ -1783,11 +1783,10 @@ static int update_edge( n2n_sn_t * sss,
                     int had_sock6 = (scan->sock6.family == AF_INET6);
                     memcpy(&scan->sock6, sender_sock, sizeof(n2n_sock_t));
                     scan->num_sockets = 0;
-                    if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                        scan->sockets[scan->num_sockets++] = scan->sock6;
-                    } else if (scan->sock.family == AF_INET) {
+                    if (scan->sock.family == AF_INET) {
                         scan->sockets[scan->num_sockets++] = scan->sock;
-                    } else if (scan->sock6.family == AF_INET6) {
+                    }
+                    if (scan->sock6.family == AF_INET6) {
                         scan->sockets[scan->num_sockets++] = scan->sock6;
                     }
                     if (local_sock_ena && local_sock) {
@@ -1800,11 +1799,10 @@ static int update_edge( n2n_sn_t * sss,
                 sn_park_prev_sock(scan, sender_sock, now);
                 memcpy(&scan->sock, sender_sock, sizeof(n2n_sock_t));
                 scan->num_sockets = 0;
-                if (scan->connect_family == AF_INET6 && scan->sock6.family == AF_INET6) {
-                    scan->sockets[scan->num_sockets++] = scan->sock6;
-                } else if (scan->sock.family == AF_INET) {
+                if (scan->sock.family == AF_INET) {
                     scan->sockets[scan->num_sockets++] = scan->sock;
-                } else if (scan->sock6.family == AF_INET6) {
+                }
+                if (scan->sock6.family == AF_INET6) {
                     scan->sockets[scan->num_sockets++] = scan->sock6;
                 }
                 if (local_sock_ena && local_sock) {

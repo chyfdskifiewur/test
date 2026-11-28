@@ -278,6 +278,7 @@ struct peer_info {
     uint8_t             punch_retry_count; /* number of punch retries, remove after max */
     uint8_t             punch_round;       /* current 2s punch round (0-based), reset on start_punch */
     time_t              punch_round_time;  /* round anchor for the 2s punch cadence */
+    uint8_t             punch_deferred;    /* edge: punch held back until the NAT verdict froze */
     time_t              direct_seen;       /* time of last direct P2P communication with this peer; 0=never */
     time_t              p2p_est_time;      /* time P2P was established (set_peer_operational); for transition grace */
     time_t              punch_answer_at;   /* edge: last extra punch round answering this peer's PROBE (DCUtR) */
@@ -602,6 +603,7 @@ struct n2n_edge
     uint8_t             nat_final;      /* 1: verdict frozen, twin check spent (cleared on restart / mapping change) */
     uint8_t             nat_reprobe;    /* one-shot: next sn1 registration re-triggers the brother's N2NF probe */
     uint8_t             punch_round_reg; /* one-shot: next registration carries the punch-round flag */
+    time_t              punch_defer_at;  /* first deferral time; punching starts after a bounded wait */
     time_t              nat_revert_at;  /* mgmt "n" fixed-port: rebind the local port at this time (0 = none) */
     time_t              nat_refresh_start; /* mgmt "n" refresh start; hard cap forces freeze/restore even if sn2 never answers */
     uint8_t             nat_rebuild_tries; /* rebuilds already run; capped so a sick environment eventually freezes */
