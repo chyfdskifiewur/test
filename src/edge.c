@@ -1819,6 +1819,10 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
                     peer->nat_type == N2N_NAT_SYMMETRIC);
     int use_pred = (peer->pred_port != 0 && peer->punch_round < 2);
 
+    /* Plain punch first: PROBE + REGISTER to the primary address only. Only
+     * after it keeps failing (punch_sym_phase) do we spray/predict ports to try
+     * a symmetric<->symmetric hole — spraying too early churns a CGNAT symmetric
+     * edge's mapping table and breaks the plain cone/symmetric path. */
     if ( we_have_ipv6 && peer_has_ipv6 ) {
         send_probe(eee, &peer->sock6, peer->mac_addr, 0);
         send_register(eee, &peer->sock6);
@@ -1826,14 +1830,16 @@ static void punch_round( n2n_edge_t * eee, struct peer_info * peer )
     if ( v4_punchable ) {
         send_probe(eee, &peer->sock, peer->mac_addr, 0);
         send_register(eee, &peer->sock);   /* primary target only, never a guess */
-        if ( use_pred )
-            punch_spray(eee, peer, 0, 1, 1);
-        else if ( peer->punch_round == 0 )
-            punch_spray(eee, peer, PUNCH_WIN_EARLY_RADIUS, 1, 0);
-        else
-            punch_spray(eee, peer,
-                        sym_side ? PUNCH_WIN_RADIUS_SYM : PUNCH_WIN_RADIUS,
-                        sym_side ? 1 : 2, 0);
+        if ( peer->punch_sym_phase ) {
+            if ( use_pred )
+                punch_spray(eee, peer, 0, 1, 1);
+            else if ( peer->punch_round == 0 )
+                punch_spray(eee, peer, PUNCH_WIN_EARLY_RADIUS, 1, 0);
+            else
+                punch_spray(eee, peer,
+                            sym_side ? PUNCH_WIN_RADIUS_SYM : PUNCH_WIN_RADIUS,
+                            sym_side ? 1 : 2, 0);
+        }
     }
 }
 
@@ -1943,31 +1949,36 @@ static void check_punch_timeouts( n2n_edge_t * eee, time_t now )
         } else if ( scan->punch_failed )
         {
             unsigned limit = punch_retry_limit_for(eee, scan);
-            /* Fast series (40s apart) up to the limit, then restart the whole
-             * series every PUNCH_SLOW_RETRY_SECS instead of giving up: NAT
-             * mappings drift over time, so a peer that failed early can still
-             * connect later. Never settling for relay-only is what kept the
-             * old release connecting where this one stalled. */
-            time_t wait = ( scan->punch_retry_count >= limit ) ? PUNCH_SLOW_RETRY_SECS : 40;
+            /* Two-phase punch:
+             *  - Plain phase: 40s apart up to the retry limit, primary port only.
+             *  - Symmetric phase: once the plain series keeps failing, switch to
+             *    port prediction + spray to try a symmetric<->symmetric hole, and
+             *    retry that every PUNCH_SLOW_RETRY_SECS instead of settling for
+             *    relay-only (NAT mappings drift over time). */
+            time_t wait;
+            if ( scan->punch_sym_phase )
+                wait = PUNCH_SLOW_RETRY_SECS;
+            else if ( scan->punch_retry_count >= limit )
+                wait = PUNCH_SLOW_RETRY_SECS;
+            else
+                wait = 40;
 
             if ( (now - scan->punch_reset_time) > wait )
             {
-                if ( scan->punch_retry_count >= limit ) {
-                    traceEvent(TRACE_NORMAL, "Slow re-punch for %s after %u failed retries",
-                               PEER_ID(mac_tmp, scan),
-                               scan->punch_retry_count);
-                    scan->punch_retry_count = 0;
-                } else {
+                if ( !scan->punch_sym_phase && scan->punch_retry_count >= limit ) {
+                    scan->punch_sym_phase = 1;
+                    traceEvent(TRACE_NORMAL, "Plain punch failed for %s - enabling symmetric port prediction/spray",
+                               PEER_ID(mac_tmp, scan));
+                } else if ( !scan->punch_sym_phase ) {
                     scan->punch_retry_count++;
                 }
                 scan->punch_failed = 0;
                 scan->punch_start_time = 0;
                 scan->lan_punch_done = 0;
                 scan->lan_punch_start = 0;
-                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (attempt %u/%u)",
+                traceEvent(TRACE_INFO, "Retrying P2P punch for %s (phase %s)",
                            PEER_ID(mac_tmp, scan),
-                           scan->punch_retry_count,
-                           punch_retry_limit_for(eee, scan));
+                           scan->punch_sym_phase ? "symmetric" : "plain");
                 start_punch(eee, scan);
             }
         }
@@ -4892,6 +4903,7 @@ static void restart_punch_for_peer( n2n_edge_t * eee,
     pending->punch_reset_time = 0;
     pending->punch_round = 0;
     pending->punch_round_time = 0;
+    pending->punch_sym_phase = 0;
     pending->lan_punch_start = 0;
     pending->lan_punch_done = 0;
     /* Drop stale LAN sockets[1] from a previous same-LAN phase; the LAN path rebuilds both. */
